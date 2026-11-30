@@ -25,13 +25,15 @@ type AgentOptions struct {
 	ServiceName  string
 	TokenFile    string
 	V2RayAPI     string
+	ClashAPI     string // sing-box clash_api 地址；为空则关闭目标网站统计
 	MetadataFile string
 }
 
 type Agent struct {
-	opts  AgentOptions
-	token []byte
-	mu    sync.Mutex
+	opts    AgentOptions
+	token   []byte
+	mu      sync.Mutex
+	targets *targetStatsSampler
 }
 
 func NewAgent(opts AgentOptions) (*Agent, error) {
@@ -46,7 +48,7 @@ func NewAgent(opts AgentOptions) (*Agent, error) {
 	if len(token) < 32 {
 		return nil, errors.New("token must contain at least 32 bytes")
 	}
-	return &Agent{opts: opts, token: token}, nil
+	return &Agent{opts: opts, token: token, targets: newTargetStatsSampler(opts)}, nil
 }
 
 func (a *Agent) Handler() http.Handler {
@@ -55,6 +57,7 @@ func (a *Agent) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/info", a.auth(a.info))
 	mux.HandleFunc("GET /v1/inbounds", a.auth(a.inbounds))
 	mux.HandleFunc("GET /v1/stats", a.auth(a.stats))
+	mux.HandleFunc("GET /app/apiv2/targetStats", a.auth(a.compatTargetStats))
 	mux.HandleFunc("POST /v1/config/validate", a.auth(a.validate))
 	mux.HandleFunc("POST /v1/config/apply", a.auth(a.apply))
 	mux.HandleFunc("POST /v1/core/restart", a.auth(a.restart))
@@ -179,6 +182,7 @@ func (a *Agent) apply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	request.Config = a.syncStatsUsers(request.Config)
+	request.Config = a.syncClashAPI(request.Config)
 	if err := a.validateConfig(request.Config); err != nil {
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
 		return

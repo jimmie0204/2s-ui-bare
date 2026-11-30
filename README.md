@@ -57,7 +57,7 @@ Agent 是独立的 systemd 服务，不是 sing-box 子进程，负责：
 - 管理 VLESS、Trojan、Hysteria2 入站用户；
 - 校验和原子应用配置；
 - 重启 sing-box，失败时恢复旧配置；
-- 查询 sing-box 用户级流量统计；
+- 查询 sing-box 用户级流量统计和目标网站级连接统计；
 - 为中心面板提供兼容的 2S-UI API；
 - 提供订阅生成需要的公网地址和端口元数据。
 
@@ -530,7 +530,202 @@ user>>>用户名>>>traffic>>>downlink
 
 ---
 
-## 十、从裸 sing-box 配置迁移到中心面板
+## 十、启用目标网站流量统计
+
+目标网站统计显示用户访问过的域名，以及每个域名的上传、下载流量。裸节点模式下，中心面板本机没有经过用户连接，必须由节点上的 sing-box 提供连接级数据。
+
+该功能依赖 sing-box 的 `experimental.clash_api`，工作链路如下：
+
+```text
+sing-box clash_api /connections
+    ↓ Agent 每 15 秒采样连接累计字节
+singbox-agent /app/apiv2/targetStats
+    ↓ 中心面板每分钟拉取增量
+中心 2S-UI target_stats 表
+    ↓
+首页「目标网站流量」和用户「目标网站」Tab
+```
+
+### 1. sing-box 配置
+
+在节点的 `/etc/sing-box/config.json` 中，在现有 `experimental` 对象内加入 `clash_api`。如果配置中已经有 `v2ray_api`，必须合并，不能再写第二个 `experimental` 对象：
+
+```json
+{
+  "experimental": {
+    "v2ray_api": {
+      "listen": "127.0.0.1:10085",
+      "stats": {
+        "enabled": true,
+        "users": ["user-a", "user-b"]
+      }
+    },
+    "clash_api": {
+      "external_controller": "127.0.0.1:9090"
+    }
+  }
+}
+```
+
+说明：
+
+- `v2ray_api` 用于**用户级总流量**，不能省略；
+- `clash_api.external_controller` 用于**目标网站/域名级流量**；
+- `127.0.0.1:10085` 和 `127.0.0.1:9090` 只允许本机 Agent 访问，不要监听公网；
+- `users` 必须填写 sing-box 入站中的用户名，例如 `user-a`、`user-b`；如果由新版 Agent 接管并通过中心面板应用配置，也可以暂时写空数组，Agent 会在 `v2ray_api.stats.enabled=true` 时根据入站用户自动维护；
+- 不要把 `clash_api` 的端口设置为与客户端入站端口相同。
+
+检查配置并重启 sing-box：
+
+```bash
+sudo /usr/local/bin/sing-box check -c /etc/sing-box/config.json
+sudo systemctl restart sing-box
+sudo ss -tlnp | grep -E '10085|9090'
+```
+
+正常情况下应看到 sing-box 监听：
+
+```text
+127.0.0.1:10085    v2ray_api
+127.0.0.1:9090      clash_api
+```
+
+可以直接检查目标连接快照：
+
+```bash
+curl -s http://127.0.0.1:9090/connections
+```
+
+有活动连接时，响应中的 `connections` 数组应包含类似以下字段：
+
+```json
+{
+  "metadata": {
+    "type": "hysteria2/hysteria2-in",
+    "host": "www.example.com"
+  },
+  "upload": 1234,
+  "download": 5678
+}
+```
+
+### 2. Agent 配置
+
+在 `/etc/default/singbox-agent` 中同时配置两个 API 地址：
+
+```ini
+SINGBOX_V2RAY_API=127.0.0.1:10085
+SINGBOX_CLASH_API=http://127.0.0.1:9090
+```
+
+也可以使用命令行参数：
+
+```bash
+singbox-agent \\
+  --v2ray-api 127.0.0.1:10085 \\
+  --clash-api http://127.0.0.1:9090
+```
+
+重启 Agent：
+
+```bash
+sudo systemctl restart singbox-agent
+sudo systemctl status singbox-agent
+```
+
+验证 Agent 是否能够取得目标流量增量：
+
+```bash
+TOKEN=$(sudo cat /etc/singbox-agent/token)
+curl -s -H "Token: $TOKEN" \\
+  http://127.0.0.1:2088/app/apiv2/targetStats
+```
+
+有流量时，响应中的 `items` 应出现 `inbound`、`target`、`up` 和 `down`：
+
+```json
+{
+  "success": true,
+  "obj": {
+    "enabled": true,
+    "items": [
+      {
+        "inbound": "hysteria2-in",
+        "target": "www.example.com",
+        "up": 1234,
+        "down": 5678
+      }
+    ]
+  }
+}
+```
+
+### 3. 中心面板节点配置
+
+在中心面板添加裸节点时，节点地址必须能够访问 Agent 的 `2088` 端口，并填写对应 Bearer Token。中心面板会：
+
+1. 每分钟读取 Agent 的用户流量计数器，写入用户和入站历史统计；
+2. 每分钟读取 Agent 的目标网站增量，写入 `target_stats`；
+3. 在首页目标网站卡片和用户目标网站 Tab 中展示结果。
+
+如果中心面板无法访问节点 Agent，用户总流量和目标网站统计都不会更新。建议只通过 WireGuard、Tailscale 或其他管理网开放 `2088`，不要把 `2088`、`9090` 或 `10085` 暴露到公网。
+
+### 4. 统计归属限制
+
+sing-box `clash_api` 的连接快照提供入站和目标域名，但不提供中心面板用户名称。裸节点 Agent 因此按“入站对应的中心用户”进行归属：
+
+- 推荐一个入站只绑定一个用户，这样用户目标网站统计最准确；
+- 如果多个用户共用同一个入站，目标网站流量无法精确区分，面板会将该入站的目标流量归到绑定该入站的用户，可能造成用户统计重复；
+- 首页全局目标网站统计在多用户共用入站时也可能重复累计；
+- 用户级总流量仍由 `v2ray_api` 的用户计数器提供，不受上述目标归属限制影响。
+
+中心面板本机直连的入站不需要 `clash_api`，本机会直接从自身 sing-box 连接追踪器采集目标网站统计；上述 `clash_api` 配置主要针对裸 sing-box + Agent 的远程节点。
+
+### 5. 常见故障排查
+
+#### 目标网站统计仍显示“无数据”
+
+依次检查：
+
+```bash
+# 1. sing-box 是否监听 clash_api
+sudo ss -tlnp | grep 9090
+
+# 2. clash_api 是否能看到活动连接
+curl -s http://127.0.0.1:9090/connections
+
+# 3. Agent 是否启用了 clash_api 地址
+systemctl show singbox-agent --property=Environment
+cat /etc/default/singbox-agent | grep SINGBOX_CLASH_API
+
+# 4. Agent 是否采集到增量
+TOKEN=$(sudo cat /etc/singbox-agent/token)
+curl -s -H "Token: $TOKEN" \\
+  http://127.0.0.1:2088/app/apiv2/targetStats
+
+# 5. 查看 Agent 和 sing-box 日志
+sudo journalctl -u singbox-agent -n 100 --no-pager
+sudo journalctl -u sing-box -n 100 --no-pager
+```
+
+如果 `connections` 为空，说明当前没有活跃连接，先产生实际代理流量再测试。统计任务按分钟运行，首次出现数据可能需要等待约 1 分钟，然后刷新面板页面。
+
+#### 用户总流量有数据，但目标网站没有数据
+
+通常是只配置了 `SINGBOX_V2RAY_API`，没有配置 `clash_api`。确认以下两项同时存在：
+
+```text
+sing-box:  experimental.clash_api.external_controller
+Agent:    SINGBOX_CLASH_API
+```
+
+#### Agent 更新配置后 clash_api 消失
+
+新版 Agent 在配置应用时，如果设置了 `SINGBOX_CLASH_API`，会自动把 `experimental.clash_api.external_controller` 注入下发配置。旧版 Agent 不具备此行为，应先更新 Agent，再由中心面板重新同步一次节点配置。
+
+---
+
+## 十一、从裸 sing-box 配置迁移到中心面板
 
 二开版提供了“导入裸 sing-box 配置”功能。
 
@@ -600,7 +795,7 @@ sudo systemctl status singbox-agent
 
 ---
 
-## 十一、日常使用流程
+## 十二、日常使用流程
 
 ### 新增入站
 
@@ -644,7 +839,7 @@ sudo systemctl status singbox-agent
 
 ---
 
-## 十二、Agent API 参考
+## 十三、Agent API 参考
 
 所有 API 都需要：
 
@@ -715,7 +910,7 @@ POST /app/apiv2/restartSb
 
 ---
 
-## 十三、常用排障命令
+## 十四、常用排障命令
 
 ### 中心面板
 
@@ -773,7 +968,7 @@ sudo ss -lntp | grep -E '2088|10085|2095|2096'
 
 ---
 
-## 十四、备份与升级
+## 十五、备份与升级
 
 ### 中心数据库备份
 
@@ -810,7 +1005,7 @@ sudo cp -a /etc/singbox-agent /root/singbox-agent-backup-$(date +%Y%m%d-%H%M%S)
 
 ---
 
-## 十五、当前边界和注意事项
+## 十六、当前边界和注意事项
 
 1. Agent 不应直接暴露公网。
 2. `experimental.v2ray_api` 只建议监听 `127.0.0.1`。
@@ -822,7 +1017,7 @@ sudo cp -a /etc/singbox-agent /root/singbox-agent-backup-$(date +%Y%m%d-%H%M%S)
 
 ---
 
-## 十六、推荐的三 VPS 部署方案
+## 十七、推荐的三 VPS 部署方案
 
 如果三台 VPS 当前都运行裸 sing-box，推荐：
 
