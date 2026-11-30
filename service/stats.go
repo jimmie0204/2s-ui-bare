@@ -154,7 +154,7 @@ type StatsService struct {
 func (s *StatsService) GetInboundTraffic() map[string]int64 {
 	var rows []TagTotal
 	err := database.GetDB().Model(model.Inbound{}).
-		Select("tag", "up + down AS traffic").
+		Select("tag, COALESCE(up, 0) + COALESCE(down, 0) AS traffic").
 		Where("node_id IS NULL").Scan(&rows).Error
 	if err != nil {
 		logger.Warning("stats: reading inbound traffic totals failed: ", err)
@@ -163,6 +163,19 @@ func (s *StatsService) GetInboundTraffic() map[string]int64 {
 	for _, row := range rows {
 		totals[row.Tag] = row.Traffic
 	}
+
+	// SaveStats drains the core before committing the database transaction. If
+	// that transaction is busy or fails, the rows are kept in pendingStats and
+	// will be retried later; the inbound row therefore temporarily lags behind
+	// the real counter. Include that delta in the live payload so the list does
+	// not jump back to a smaller value (or zero) during the retry window.
+	pendingMu.Lock()
+	for _, row := range pendingStats {
+		if row.Resource == "inbound" {
+			totals[row.Tag] += row.Traffic
+		}
+	}
+	pendingMu.Unlock()
 	return totals
 }
 
@@ -215,6 +228,39 @@ func takePending() []model.Stats {
 	pendingMu.Lock()
 	defer pendingMu.Unlock()
 	return takePendingLocked(&pendingStats)
+}
+
+// pendingClientTraffic returns bytes drained from the core whose transaction
+// has not committed yet. It is used only for live quota displays; the retry
+// still owns the actual database update, so callers must not write these
+// values back themselves.
+func pendingClientTraffic() map[string]core.UserBytes {
+	pendingMu.Lock()
+	defer pendingMu.Unlock()
+	traffic := make(map[string]core.UserBytes)
+	for _, row := range pendingStats {
+		if row.Resource != "user" {
+			continue
+		}
+		v := traffic[row.Tag]
+		if row.Direction {
+			v.Up += row.Traffic
+		} else {
+			v.Down += row.Traffic
+		}
+		traffic[row.Tag] = v
+	}
+	return traffic
+}
+
+func addPendingClientTraffic(clients []model.Client) {
+	pending := pendingClientTraffic()
+	for i := range clients {
+		if delta, ok := pending[clients[i].Name]; ok {
+			clients[i].Up += delta.Up
+			clients[i].Down += delta.Down
+		}
+	}
 }
 
 func takePendingTargets() []model.TargetStats {

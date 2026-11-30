@@ -16,6 +16,7 @@ func main() {
 	service := flag.String("service", envOr("SINGBOX_SERVICE", "sing-box"), "systemd 服务名")
 	tokenFile := flag.String("token-file", envOr("SINGBOX_AGENT_TOKEN_FILE", "/etc/singbox-agent/token"), "Bearer token 文件")
 	v2rayAPI := flag.String("v2ray-api", envOr("SINGBOX_V2RAY_API", ""), "sing-box v2ray_api gRPC 地址；为空则关闭用户流量统计")
+	clashAPI := flag.String("clash-api", envOr("SINGBOX_CLASH_API", ""), "sing-box clash_api HTTP 地址；为空则关闭目标网站流量统计")
 	metadataFile := flag.String("metadata", envOr("SINGBOX_AGENT_METADATA", "/etc/singbox-agent/metadata.yaml"), "订阅公网元数据文件")
 	flag.Parse()
 
@@ -25,6 +26,7 @@ func main() {
 		ServiceName:  *service,
 		TokenFile:    *tokenFile,
 		V2RayAPI:     *v2rayAPI,
+		ClashAPI:     *clashAPI,
 		MetadataFile: *metadataFile,
 	})
 	if err != nil {
@@ -32,6 +34,9 @@ func main() {
 	}
 
 	log.Printf("singbox-agent listening on %s, config=%s", *listen, *configPath)
+	if *clashAPI != "" {
+		go a.targets.run()
+	}
 	server := &http.Server{
 		Addr:              *listen,
 		Handler:           a.Handler(),

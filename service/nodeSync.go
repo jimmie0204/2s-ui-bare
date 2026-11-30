@@ -19,6 +19,7 @@ import (
 	"github.com/shenaba/2s-ui/util/common"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // NodeSyncService owns everything that writes TO a node: adopting its inbounds
@@ -589,7 +590,7 @@ func (s *NodeSyncService) runReconcile(nodeId uint, startGen uint64) error {
 			}
 			if len(tags) > 0 {
 				if err := s.AdoptInbounds(nodeId, tags, "", "system-bootstrap"); err != nil {
-					return common.NewError("bare node bootstrap failed: "+err.Error())
+					return common.NewError("bare node bootstrap failed: " + err.Error())
 				}
 			}
 		}
@@ -1297,111 +1298,134 @@ func (s *NodeSyncService) collectNodeTraffic(node *model.Node) error {
 				return err
 			}
 		}
+
+		// Node users are not routed through this panel's local core, so the
+		// regular stats flush cannot create their history rows. Persist the
+		// deltas collected above as user stats as part of the same transaction
+		// that advances the baseline; otherwise the user list shows totals while
+		// its graph stays permanently empty.
+		trafficAge, err := (&SettingService{}).GetTrafficAge()
+		if err != nil {
+			return err
+		}
+		if trafficAge > 0 && len(deltas) > 0 {
+			bucketSeconds, err := (&SettingService{}).GetStatsBucketSeconds()
+			if err != nil {
+				return err
+			}
+			if bucketSeconds < 1 {
+				bucketSeconds = 60
+			}
+			bucket := time.Now().Unix()
+			bucket -= bucket % bucketSeconds
+			rows := make([]model.Stats, 0, len(deltas)*2)
+			// The same deltas folded into the users' inbounds, so the per-inbound
+			// graph is not permanently empty for node copies: the local core never
+			// sees this traffic, only the node does, and the node reports per-user
+			// counters only. A user belonging to several inbounds counts towards
+			// each of them, like the local core counting the client in every
+			// inbound it is in.
+			clientInbounds := map[string][]string{}
+			var clientRows []model.Client
+			if err := tx.Where("name IN ?", clientNamesOf(deltas)).Find(&clientRows).Error; err == nil {
+				for i := range clientRows {
+					var ids []uint
+					if json.Unmarshal(clientRows[i].Inbounds, &ids) != nil {
+						continue
+					}
+					if len(ids) > 0 {
+						clientInbounds[clientRows[i].Name] = make([]string, 0, len(ids))
+						for _, id := range ids {
+							if tag, ok := inboundTagById(tx, id); ok {
+								clientInbounds[clientRows[i].Name] = append(clientInbounds[clientRows[i].Name], tag)
+							}
+						}
+					}
+				}
+			}
+			type inboundDelta struct{ up, down int64 }
+			inboundDeltas := map[string]*inboundDelta{}
+			inboundOrder := []string{}
+			for name, d := range deltas {
+				if d.down > 0 {
+					rows = append(rows, model.Stats{DateTime: bucket, Resource: "user", Tag: name, Direction: false, Traffic: d.down})
+				}
+				if d.up > 0 {
+					rows = append(rows, model.Stats{DateTime: bucket, Resource: "user", Tag: name, Direction: true, Traffic: d.up})
+				}
+				for _, tag := range clientInbounds[name] {
+					t, ok := inboundDeltas[tag]
+					if !ok {
+						t = &inboundDelta{}
+						inboundDeltas[tag] = t
+						inboundOrder = append(inboundOrder, tag)
+					}
+					t.up += d.up
+					t.down += d.down
+				}
+			}
+			for _, tag := range inboundOrder {
+				d := inboundDeltas[tag]
+				if d.down > 0 {
+					rows = append(rows, model.Stats{DateTime: bucket, Resource: "inbound", Tag: tag, Direction: false, Traffic: d.down})
+				}
+				if d.up > 0 {
+					rows = append(rows, model.Stats{DateTime: bucket, Resource: "inbound", Tag: tag, Direction: true, Traffic: d.up})
+				}
+			}
+			if len(rows) > 0 {
+				if err := tx.Clauses(clause.OnConflict{
+					Columns: []clause.Column{{Name: "resource"}, {Name: "tag"}, {Name: "date_time"}, {Name: "direction"}},
+					DoUpdates: clause.Assignments(map[string]interface{}{
+						"traffic": gorm.Expr("stats.traffic + excluded.traffic"),
+					}),
+				}).Create(&rows).Error; err != nil {
+					return err
+				}
+			}
+		}
+
+		// 目标网站流量：节点 agent 采样 clash_api 连接快照并按 (入站, 目标) 累计
+		// 增量，这里拉取后按「入站 -> 归属客户端」归因写入 target_stats。
+		if err := s.collectNodeTargetStats(node, tx, client); err != nil {
+			logger.Warning("nodes: collect target stats from ", node.Name, ": ", err)
+		}
+
 		return tx.Model(model.Node{}).Where("id = ?", node.Id).Update("baselines", baselineJSON).Error
 	})
 }
 
-// nodeClientState only carries name/enable/config/inbounds/expiry/group/links;
-// up/down come from a second projection of the same clients GET payload.
-func clientUp(c nodeClientState) int64   { return c.Up }
-func clientDown(c nodeClientState) int64 { return c.Down }
-
-// ---------- helpers ----------
-
-func (s *NodeSyncService) getNodeById(id uint) (*model.Node, error) {
-	var node model.Node
-	if err := database.GetDB().Model(model.Node{}).Where("id = ?", id).First(&node).Error; err != nil {
-		return nil, err
+// collectNodeTargetStats pulls the node agent's per-(inbound, target) traffic
+// deltas and books them into target_stats, attributing each inbound's traffic
+// to the clients that belong to it (a client in several inbounds counts each
+// way, like the local tracker would).
+func (s *NodeSyncService) collectNodeTargetStats(node *model.Node, tx *gorm.DB, client *http.Client) error {
+	obj, err := s.nodeGet(node, client, "targetStats", nil)
+	if err != nil {
+		// 旧版 agent 没有这个端点；静默跳过，不刷日志。
+		return nil
 	}
-	return &node, nil
-}
-
-// claimReconcile takes the per-node single-flight slot and snapshots the dirty
-// generation the run reconciles against. force (interactive callers) skips the
-// backoff but never the busy check.
-func (s *NodeSyncService) claimReconcile(nodeId uint, force bool) (uint64, bool) {
-	reconcileMu.Lock()
-	defer reconcileMu.Unlock()
-	if reconcileBusy[nodeId] {
-		return 0, false
+	var payload struct {
+		Enabled bool `json:"enabled"`
+		Items   []struct {
+			Inbound string `json:"inbound"`
+			Target  string `json:"target"`
+			Up      int64  `json:"up"`
+			Down    int64  `json:"down"`
+		} `json:"items"`
 	}
-	if !force {
-		if last, ok := reconcileLast[nodeId]; ok && time.Since(last) < reconcileBackoff {
-			return 0, false
-		}
+	if err := json.Unmarshal(obj, &payload); err != nil {
+		return nil
 	}
-	reconcileBusy[nodeId] = true
-	return dirtyGen, true
-}
-
-// bumpDirtyGen must run BEFORE the corresponding dirty=true DB write: a
-// reconcile that claimed earlier then sees a newer generation and refuses to
-// clear a flag whose change it never read.
-func bumpDirtyGen() {
-	reconcileMu.Lock()
-	dirtyGen++
-	reconcileMu.Unlock()
-}
-
-func (s *NodeSyncService) dirtyUnchangedSince(gen uint64) bool {
-	reconcileMu.Lock()
-	defer reconcileMu.Unlock()
-	return dirtyGen == gen
-}
-
-func (s *NodeSyncService) releaseReconcile(nodeId uint) {
-	reconcileMu.Lock()
-	defer reconcileMu.Unlock()
-	reconcileBusy[nodeId] = false
-	reconcileLast[nodeId] = time.Now()
-}
-
-// jsonEqual compares two JSON values structurally (ignoring key order / whitespace).
-func jsonEqual(a interface{}, b json.RawMessage) bool {
-	var ar json.RawMessage
-	switch v := a.(type) {
-	case json.RawMessage:
-		ar = v
-	case []byte:
-		ar = v
-	default:
-		m, err := json.Marshal(a)
-		if err != nil {
-			return false
-		}
-		ar = m
+	if !payload.Enabled || len(payload.Items) == 0 {
+		return nil
 	}
-	var av, bv interface{}
-	if err := json.Unmarshal(ar, &av); err != nil {
-		return false
-	}
-	if err := json.Unmarshal(b, &bv); err != nil {
-		return false
-	}
-	am, _ := json.Marshal(canonical(av))
-	bm, _ := json.Marshal(canonical(bv))
-	return string(am) == string(bm)
-}
 
-// canonical recursively normalises maps so Marshal is order-stable.
-func canonical(v interface{}) interface{} {
-	switch t := v.(type) {
-	case map[string]interface{}:
-		out := make(map[string]interface{}, len(t))
-		for k, val := range t {
-			out[k] = canonical(val)
-		}
-		return out
-	case []interface{}:
-		for i := range t {
-			t[i] = canonical(t[i])
-		}
-		return t
+	// 入站 tag -> 归属客户端名
+	var clientRows []model.Client
+	if err := tx.Find(&clientRows).Error; err != nil {
+		return err
 	}
-	return v
-}
+	tagClients := map[string][]string{}
 
-func mustJSON(v interface{}) []byte {
-	b, _ := json.Marshal(v)
-	return b
-}
+[Showing lines 1-1429 of 1612 (50.0KB limit). Use offset=1430 to continue.]
